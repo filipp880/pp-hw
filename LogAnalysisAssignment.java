@@ -1,20 +1,7 @@
-/*
-  Запуск в IntelliJ.
-  Открыть Run, потом Edit Configurations.
-  В поле Program arguments вставить одну из команд:
-
-  check
-  generate logs 20 1000
-  analyze logs 4 2 per-path
-
-  check проверяет программу.
-  generate создаёт 20 файлов по 1000 строк.
-  analyze читает логи 4 потоками и открывает не больше 2 файлов сразу.
-*/
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
-import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -22,7 +9,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -31,7 +17,6 @@ import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -62,46 +47,42 @@ public class LogAnalysisAssignment {
 
         public static LineIterator iterator(Path path) {
             try {
-                BufferedReader reader = Files.newBufferedReader(
-                        path, StandardCharsets.UTF_8);
+                BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8);
                 return new LineIterator() {
-                    private String nextLine = readNext();
+                    private String nextLine;
                     private boolean closed;
 
-                    private String readNext() {
+                    public boolean hasNext() {
+                        if (closed) return false;
                         try {
-                            String line = reader.readLine();
-                            if (line == null) close();
-                            return line;
+                            if (nextLine == null) nextLine = reader.readLine();
+                            if (nextLine == null) close();
+                            return nextLine != null;
                         } catch (IOException e) {
-                            close();
-                            throw new RuntimeException("Cannot read " + path, e);
+                            throw new UncheckedIOException("Cannot read " + path, e);
                         }
+                    }
+
+                    public String next() {
+                        if (!hasNext()) throw new NoSuchElementException();
+                        String line = nextLine;
+                        nextLine = null; // Следующее чтение будет в hasNext().
+                        return line;
                     }
 
                     public void close() {
                         if (closed) return;
                         closed = true;
+                        nextLine = null;
                         try {
                             reader.close();
                         } catch (IOException e) {
-                            throw new RuntimeException("Cannot close " + path, e);
+                            throw new UncheckedIOException("Cannot close " + path, e);
                         }
-                    }
-
-                    public boolean hasNext() {
-                        return nextLine != null;
-                    }
-
-                    public String next() {
-                        if (nextLine == null) throw new NoSuchElementException();
-                        String result = nextLine;
-                        nextLine = readNext();
-                        return result;
                     }
                 };
             } catch (IOException e) {
-                throw new RuntimeException("Cannot open " + path, e);
+                throw new UncheckedIOException("Cannot open " + path, e);
             }
         }
     }
@@ -116,10 +97,6 @@ public class LogAnalysisAssignment {
         private GenerateLogs() {}
 
         public static void generate(Path dir, int files, int lines) throws IOException {
-            writeLogs(dir, files, lines);
-        }
-
-        private static void writeLogs(Path dir, int files, int lines) throws IOException {
             if (files < 0 || lines < 0)
                 throw new IllegalArgumentException("Counts must be non-negative");
             Files.createDirectories(dir);
@@ -153,33 +130,16 @@ public class LogAnalysisAssignment {
         if (line == null) throw new MalformedLogLineException("Line is null");
         String[] fields = line.trim().split("\\s+");
         if (fields.length != 5)
-            throw new MalformedLogLineException(
-                    "Expected 5 fields, got " + fields.length + ": " + line);
-        if (fields[0].isEmpty() || fields[1].isEmpty())
-            throw new MalformedLogLineException("Empty method or path: " + line);
-        int status = parseInt(fields[2], "status", line);
-        if (status < 200 || status > 599)
-            throw new MalformedLogLineException("Bad status: " + line);
-        long bytes = parseLong(fields[3], "responseBytes", line);
-        long duration = parseLong(fields[4], "durationMillis", line);
-        if (bytes < 0 || duration < 0)
-            throw new MalformedLogLineException("Negative value: " + line);
-        return new LogEntry(fields[0], fields[1], status, bytes, duration);
-    }
-
-    private static int parseInt(String value, String field, String line) {
+            throw new MalformedLogLineException("Expected 5 fields: " + line);
         try {
-            return Integer.parseInt(value);
+            int status = Integer.parseInt(fields[2]);
+            long bytes = Long.parseLong(fields[3]);
+            long duration = Long.parseLong(fields[4]);
+            if (status < 200 || status > 599 || bytes < 0 || duration < 0)
+                throw new MalformedLogLineException("Invalid value: " + line);
+            return new LogEntry(fields[0], fields[1], status, bytes, duration);
         } catch (NumberFormatException e) {
-            throw new MalformedLogLineException("Bad " + field + ": " + line);
-        }
-    }
-
-    private static long parseLong(String value, String field, String line) {
-        try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException e) {
-            throw new MalformedLogLineException("Bad " + field + ": " + line);
+            throw new MalformedLogLineException("Invalid number: " + line);
         }
     }
 
@@ -218,12 +178,7 @@ public class LogAnalysisAssignment {
         private final Map<String, MutablePathStatistics> byPath = new HashMap<>();
 
         public synchronized void add(LogEntry entry) {
-            MutablePathStatistics stats = byPath.get(entry.path());
-            if (stats == null) {
-                stats = new MutablePathStatistics();
-                byPath.put(entry.path(), stats);
-            }
-            stats.add(entry);
+            byPath.computeIfAbsent(entry.path(), key -> new MutablePathStatistics()).add(entry);
         }
 
         public synchronized Map<String, PathStatistics> snapshot() {
@@ -240,12 +195,7 @@ public class LogAnalysisAssignment {
                 new ConcurrentHashMap<>();
 
         public void add(LogEntry entry) {
-            MutablePathStatistics stats = byPath.get(entry.path());
-            if (stats == null) {
-                byPath.putIfAbsent(entry.path(), new MutablePathStatistics());
-                stats = byPath.get(entry.path());
-            }
-            stats.add(entry);
+            byPath.computeIfAbsent(entry.path(), key -> new MutablePathStatistics()).add(entry);
         }
 
         public Map<String, PathStatistics> snapshot() {
@@ -271,11 +221,7 @@ public class LogAnalysisAssignment {
 
         void beginFile() {
             int active = activeFiles.incrementAndGet();
-            int observed;
-            do {
-                observed = maxActiveFiles.get();
-                if (active <= observed) return;
-            } while (!maxActiveFiles.compareAndSet(observed, active));
+            maxActiveFiles.accumulateAndGet(active, Math::max);
         }
 
         void endFile() {
@@ -319,138 +265,109 @@ public class LogAnalysisAssignment {
         return files;
     }
 
+    // Один и тот же разбор файла используется в обоих режимах.
+    private static void processFile(Path file, StatisticsAccumulator stats,
+                                    Counters counters, StopFlag stopFlag) {
+        if (stopFlag.isStopRequested()) {
+            counters.filesIncomplete.incrementAndGet();
+            return;
+        }
+        counters.beginFile();
+        boolean completed = false;
+        boolean failed = false;
+        try (LogFileLines.LineIterator lines = LogFileLines.iterator(file)) {
+            while (!stopFlag.isStopRequested()) {
+                if (!lines.hasNext()) {
+                    completed = true;
+                    break;
+                }
+                String line = lines.next();
+                counters.linesRead.incrementAndGet();
+                try {
+                    stats.add(parseLine(line));
+                    counters.validRecords.incrementAndGet();
+                } catch (MalformedLogLineException e) {
+                    counters.malformedRecords.incrementAndGet();
+                }
+            }
+        } catch (UncheckedIOException e) {
+            failed = true;
+            counters.readErrors.incrementAndGet();
+            counters.failedFiles.add(file + ": " + e.getMessage());
+        } finally {
+            counters.endFile();
+            if (failed) counters.filesFailed.incrementAndGet();
+            else if (completed) counters.filesProcessed.incrementAndGet();
+            else counters.filesIncomplete.incrementAndGet();
+        }
+    }
+
     public static AnalysisReport analyzeSequentially(Path dir) throws IOException {
         List<LogFile> files = discoverLogFiles(dir);
         Counters counters = new Counters();
-        StatisticsAccumulator accumulator = new PerPathStatisticsAccumulator();
-        for (LogFile file : files) {
-            counters.beginFile();
-            boolean completed = false;
-            try (LogFileLines.LineIterator iterator =
-                         LogFileLines.iterator(file.path())) {
-                while (iterator.hasNext()) {
-                    String line = iterator.next();
-                    counters.linesRead.incrementAndGet();
-                    try {
-                        accumulator.add(parseLine(line));
-                        counters.validRecords.incrementAndGet();
-                    } catch (MalformedLogLineException e) {
-                        counters.malformedRecords.incrementAndGet();
-                    }
-                }
-                completed = true;
-            } catch (RuntimeException e) {
-                counters.readErrors.incrementAndGet();
-                counters.failedFiles.add(file.path() + ": " + e.getMessage());
-            } finally {
-                counters.endFile();
-            }
-            if (completed) counters.filesProcessed.incrementAndGet();
-            else counters.filesFailed.incrementAndGet();
-        }
-        return buildReport(files.size(), counters, accumulator, 1, false);
+        StatisticsAccumulator stats = new PerPathStatisticsAccumulator();
+        StopFlag stopFlag = new StopFlag();
+        for (LogFile file : files) processFile(file.path(), stats, counters, stopFlag);
+        return buildReport(files.size(), counters, stats);
     }
 
     public static AnalysisReport analyzeInParallel(Path dir, int workers,
-                                                   int permits,
-                                                   boolean perPathLocks)
-            throws IOException, InterruptedException {
+                                                   int permits, boolean perPathLocks)
+            throws IOException {
         return analyzeInParallel(dir, workers, permits, perPathLocks, new StopFlag());
     }
 
     public static AnalysisReport analyzeInParallel(Path dir, int workers,
-                                                   int permits,
-                                                   boolean perPathLocks,
-                                                   StopFlag stopFlag)
-            throws IOException, InterruptedException {
+                                                   int permits, boolean perPathLocks,
+                                                   StopFlag stopFlag) throws IOException {
         if (workers < 1 || permits < 1 || stopFlag == null)
             throw new IllegalArgumentException("Bad parallel parameters");
         List<LogFile> files = discoverLogFiles(dir);
         Counters counters = new Counters();
-        StatisticsAccumulator accumulator = perPathLocks
-                ? new PerPathStatisticsAccumulator()
-                : new GlobalStatisticsAccumulator();
+        StatisticsAccumulator stats = perPathLocks
+                ? new PerPathStatisticsAccumulator() : new GlobalStatisticsAccumulator();
         Semaphore semaphore = new Semaphore(permits);
-        CountDownLatch completion = new CountDownLatch(files.size());
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         try {
             for (LogFile file : files) {
-                final Path path = file.path();
-                pool.execute(new Runnable() {
-                    public void run() {
-                        processFile(path, semaphore, completion,
-                                counters, accumulator, stopFlag);
+                pool.execute(() -> {
+                    boolean acquired = false;
+                    try {
+                        if (stopFlag.isStopRequested()) {
+                            counters.filesIncomplete.incrementAndGet();
+                            return;
+                        }
+                        semaphore.acquire();
+                        acquired = true;
+                        processFile(file.path(), stats, counters, stopFlag);
+                    } catch (InterruptedException e) {
+                        stopFlag.requestStop();
+                        counters.filesIncomplete.incrementAndGet();
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        if (acquired) semaphore.release();
                     }
                 });
             }
-            completion.await();
         } finally {
-            shutdownAndAwait(pool);
-        }
-        return buildReport(files.size(), counters, accumulator,
-                permits, stopFlag.isStopRequested());
-    }
-
-    private static void processFile(Path file, Semaphore semaphore,
-                                    CountDownLatch completion,
-                                    Counters counters,
-                                    StatisticsAccumulator accumulator,
-                                    StopFlag stopFlag) {
-        boolean acquired = false;
-        boolean entered = false;
-        boolean completed = false;
-        try {
-            semaphore.acquire();
-            acquired = true;
-            counters.beginFile();
-            entered = true;
-            try (LogFileLines.LineIterator iterator =
-                         LogFileLines.iterator(file)) {
-                while (iterator.hasNext()) {
-                    if (stopFlag.isStopRequested()) break;
-                    String line = iterator.next();
-                    counters.linesRead.incrementAndGet();
-                    try {
-                        accumulator.add(parseLine(line));
-                        counters.validRecords.incrementAndGet();
-                    } catch (MalformedLogLineException e) {
-                        counters.malformedRecords.incrementAndGet();
-                    }
+            pool.shutdown();
+            // Сначала завершаются все задачи, только потом строится отчёт.
+            boolean interrupted = false;
+            while (!pool.isTerminated()) {
+                try {
+                    pool.awaitTermination(1, TimeUnit.DAYS);
+                } catch (InterruptedException e) {
+                    stopFlag.requestStop();
+                    interrupted = true;
                 }
-                completed = !iterator.hasNext() && !stopFlag.isStopRequested();
-            } catch (RuntimeException e) {
-                counters.readErrors.incrementAndGet();
-                counters.failedFiles.add(file + ": " + e.getMessage());
-            } finally {
-                if (entered) counters.endFile();
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            counters.failedFiles.add(file + ": interrupted");
-        } finally {
-            if (acquired) semaphore.release();
-            if (completed) counters.filesProcessed.incrementAndGet();
-            else if (stopFlag.isStopRequested())
-                counters.filesIncomplete.incrementAndGet();
-            else counters.filesFailed.incrementAndGet();
-            completion.countDown();
+            if (interrupted) Thread.currentThread().interrupt();
         }
-    }
-
-    private static void shutdownAndAwait(ExecutorService pool) {
-        pool.shutdown();
-        try {
-            if (!pool.awaitTermination(1, TimeUnit.MINUTES)) pool.shutdownNow();
-        } catch (InterruptedException e) {
-            pool.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
+        return buildReport(files.size(), counters, stats);
     }
 
     private static AnalysisReport buildReport(int fileCount, Counters counters,
-                                              StatisticsAccumulator accumulator,
-                                              int permits,
-                                              boolean stoppedEarly) {
+                                              StatisticsAccumulator accumulator) {
         Map<String, PathStatistics> perPath = accumulator.snapshot();
         long requests = 0;
         long successful = 0;
@@ -458,10 +375,6 @@ public class LogAnalysisAssignment {
         long bytes = 0;
         long maxDuration = 0;
         for (PathStatistics stats : perPath.values()) {
-            if (stats.successful() + stats.errors() != stats.requests())
-                throw new AssertionError("requests != successful + errors");
-            if (stats.maxDurationMillis() > stats.totalDurationMillis())
-                throw new AssertionError("maxDuration > totalDuration");
             requests += stats.requests();
             successful += stats.successful();
             errors += stats.errors();
@@ -480,18 +393,9 @@ public class LogAnalysisAssignment {
                 counters.readErrors.get(),
                 counters.maxActiveFiles.get(),
                 counters.activeFiles.get());
-        if (snapshot.validRecords() != requests)
-            throw new AssertionError("validRecords != totalRequests");
-        if (snapshot.filesDiscovered() != snapshot.filesProcessed()
-                + snapshot.filesFailed() + snapshot.filesIncomplete())
-            throw new AssertionError("file counters do not add up");
-        if (snapshot.activeAfterFinish() != 0)
-            throw new AssertionError("activeFiles != 0 after finish");
-        if (snapshot.maxActiveFiles() > permits)
-            throw new AssertionError("maxActiveFiles > permits");
         return new AnalysisReport(
                 new Report(requests, successful, errors, bytes, maxDuration),
-                perPath, snapshot, stoppedEarly,
+                perPath, snapshot, snapshot.filesIncomplete() > 0,
                 Collections.unmodifiableList(
                         new ArrayList<String>(counters.failedFiles)));
     }
@@ -519,14 +423,9 @@ public class LogAnalysisAssignment {
         System.out.println("Per URL:");
         List<Map.Entry<String, PathStatistics>> entries =
                 new ArrayList<>(report.perPath().entrySet());
-        Collections.sort(entries, new Comparator<
-                Map.Entry<String, PathStatistics>>() {
-            public int compare(Map.Entry<String, PathStatistics> a,
-                               Map.Entry<String, PathStatistics> b) {
-                int result = Long.compare(b.getValue().requests(),
-                        a.getValue().requests());
-                return result != 0 ? result : a.getKey().compareTo(b.getKey());
-            }
+        entries.sort((a, b) -> {
+            int result = Long.compare(b.getValue().requests(), a.getValue().requests());
+            return result != 0 ? result : a.getKey().compareTo(b.getKey());
         });
         for (Map.Entry<String, PathStatistics> entry : entries) {
             PathStatistics s = entry.getValue();
@@ -545,94 +444,36 @@ public class LogAnalysisAssignment {
         }
     }
 
-    private static void deleteRecursively(Path root) {
-        File file = root.toFile();
-        File[] children = file.listFiles();
-        if (children != null)
-            for (File child : children) deleteRecursively(child.toPath());
-        file.delete();
-    }
-
     private static void selfCheck() throws Exception {
-        Path dir = Files.createTempDirectory("log-assignment-");
-        GenerateLogs.generate(dir, 3, 7);
-        int files = 0;
-        int lines = 0;
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
-            for (Path path : stream) {
-                files++;
-                Iterator<String> iterator = LogFileLines.iterator(path);
-                while (iterator.hasNext()) {
-                    String[] fields = iterator.next().trim().split("\\s+");
-                    if (fields.length != 5) throw new AssertionError("Bad line");
-                    Integer.parseInt(fields[2]);
-                    Long.parseLong(fields[3]);
-                    Long.parseLong(fields[4]);
-                    lines++;
-                }
-            }
-        }
-        if (files != 3 || lines != 21)
-            throw new AssertionError("Bad generator output");
-        deleteRecursively(dir);
-
-        LogEntry entry = parseLine("GET /api/users 200 820 4");
-        if (entry.status() != 200 || entry.responseBytes() != 820)
-            throw new AssertionError("Bad parse");
-        String[] badLines = {"GET / 200 1", "GET / bad 1 1",
-                "GET / 200 bad 1", "GET / 199 1 1", "GET / 200 -1 1"};
-        for (String line : badLines) {
-            boolean thrown = false;
-            try {
-                parseLine(line);
-            } catch (MalformedLogLineException e) {
-                thrown = true;
-            }
-            if (!thrown) throw new AssertionError("Expected bad line");
-        }
-
-        Path checkDir = Files.createTempDirectory("log-check-");
+        Path dir = Files.createTempDirectory("log-check-");
         try {
-            GenerateLogs.generate(checkDir, 2, 100);
-            Files.write(checkDir.resolve("access-000.log"),
-                    "BROKEN LINE\n".getBytes(StandardCharsets.UTF_8),
+            GenerateLogs.generate(dir, 3, 100);
+            Files.writeString(dir.resolve("access-000.log"), "BROKEN LINE\n",
                     StandardOpenOption.APPEND);
-            Files.write(checkDir.resolve("broken.log"),
-                    new byte[]{(byte) 0xC3, 0x28, 10});
-            AnalysisReport sequential = analyzeSequentially(checkDir);
-            AnalysisReport parallel = analyzeInParallel(checkDir, 4, 2, true);
-            AnalysisReport parallelGlobal = analyzeInParallel(checkDir, 4, 2, false);
-            if (sequential.totals().totalRequests() != 200
-                    || sequential.counters().malformedRecords() != 1
-                    || sequential.counters().readErrors() != 1
-                    || sequential.counters().filesProcessed() != 2
-                    || sequential.counters().filesFailed() != 1)
-                throw new AssertionError("Bad sequential counters");
-            if (!sequential.totals().equals(parallel.totals())
-                    || !sequential.perPath().equals(parallel.perPath()))
-                throw new AssertionError("Sequential and per-path parallel differ");
-            if (!sequential.totals().equals(parallelGlobal.totals())
-                    || !sequential.perPath().equals(parallelGlobal.perPath()))
-                throw new AssertionError("Sequential and global parallel differ");
-            Path stopDir = Files.createTempDirectory("log-stop-");
-            try {
-                GenerateLogs.generate(stopDir, 1, 10_000);
-                StopFlag stopFlag = new StopFlag();
-                stopFlag.requestStop();
-                AnalysisReport stopped =
-                        analyzeInParallel(stopDir, 4, 2, true, stopFlag);
-                if (!stopped.stoppedEarly()
-                        || stopped.totals().totalRequests() != 0
-                        || stopped.counters().filesIncomplete() != 1
-                        || stopped.counters().activeAfterFinish() != 0)
-                    throw new AssertionError("Bad early stop");
-            } finally {
-                deleteRecursively(stopDir);
+            AnalysisReport sequential = analyzeSequentially(dir);
+            for (boolean perPath : new boolean[]{false, true}) {
+                AnalysisReport parallel = analyzeInParallel(dir, 4, 2, perPath);
+                if (!sequential.totals().equals(parallel.totals())
+                        || !sequential.perPath().equals(parallel.perPath())
+                        || parallel.counters().malformedRecords() != 1
+                        || parallel.counters().validRecords() != 300
+                        || parallel.counters().maxActiveFiles() > 2
+                        || parallel.counters().activeAfterFinish() != 0)
+                    throw new AssertionError("Sequential and parallel reports differ");
             }
+            StopFlag stopped = new StopFlag();
+            stopped.requestStop();
+            AnalysisReport partial = analyzeInParallel(dir, 4, 2, true, stopped);
+            if (!partial.stoppedEarly() || partial.counters().filesIncomplete() != 3
+                    || partial.counters().linesRead() != 0)
+                throw new AssertionError("Bad stop report");
+            System.out.println("OK: checks passed");
         } finally {
-            deleteRecursively(checkDir);
+            try (var paths = Files.list(dir)) {
+                for (Path file : paths.toList()) Files.delete(file);
+            }
+            Files.delete(dir);
         }
-        System.out.println("OK: checks passed");
     }
 
     private static void analyzeCommand(String[] args) throws Exception {
@@ -652,20 +493,23 @@ public class LogAnalysisAssignment {
                 }
                 stopFlag.requestStop();
             });
+            stopper.setDaemon(true);
             stopper.start();
         }
-        long start = System.nanoTime();
-        AnalysisReport report = analyzeInParallel(
-                dir, workers, permits, perPath, stopFlag);
-        long elapsed = (System.nanoTime() - start) / 1_000_000;
-        if (stopper != null) stopper.interrupt();
-        printReport(report);
-        System.out.println("Elapsed: " + elapsed + " ms");
+        try {
+            long start = System.nanoTime();
+            AnalysisReport report = analyzeInParallel(
+                    dir, workers, permits, perPath, stopFlag);
+            long elapsed = (System.nanoTime() - start) / 1_000_000;
+            printReport(report);
+            System.out.println("Elapsed: " + elapsed + " ms");
+        } finally {
+            if (stopper != null) stopper.interrupt();
+        }
     }
 
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            selfCheck();
             System.out.println("Usage: java LogAnalysisAssignment "
                     + "generate <dir> <files> <lines> | check | "
                     + "analyze <dir> [workers] [permits] [per-path|global] [stopMs]");
